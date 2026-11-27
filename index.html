@@ -1,669 +1,227 @@
-<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>サポーターズサイト｜レイビレッジ</title>
-<style>
-:root{
-  color-scheme: light dark;
-  --bg1:#D8F3EA; --bg2:#FFEFC9;
-  --bg:#EEF5F1; --surface:#FFFFFF; --ink:#1B2A25; --muted:#586A62;
-  --forest:#0B7F74; --on-forest:#FFFFFF;
-  --btn:#D4432D; --on-btn:#FFFFFF;
-  --sun:#F0BE3E; --on-sun:#2A2208;
-  --line:#C9D8D1; --ok:#2F7A58; --err:#C2503F; --gray:#D5DBD7; --gray-ink:#66736D;
+/**
+ * サポーターズサイト 受付用 Google Apps Script（第2版）
+ *
+ * できること
+ *  1. 申し込み（1日でも、続けて何日でも）をスプレッドシートに記録
+ *  2. 管理人と本人の両方にメールを送る
+ *  3. カレンダー用に「日ごとの申し込み人数」と「本人の申し込み」を返す
+ *  4. 管理人画面に、月ごとの一覧を返す
+ */
+
+// ===== 設定 =====
+const ADMIN_EMAIL = 'leivillagecrew@gmail.com';
+const ADMIN_KEY = 'ここを管理人だけが知るパスコードに変える';
+const SHEET_NAME = '申込一覧';
+const FEE_VOLUNTEER = 500;      // 1日あたり
+const FEE_MEAL = 300;           // 1日あたり
+const CLOSED_WEEKDAYS = [1, 4]; // 定休日（0=日,1=月,2=火,3=水,4=木,5=金,6=土）
+const MAX_SPAN = 31;            // 続けて申し込める最大日数
+const TZ = 'Asia/Tokyo';
+const WD = ['日', '月', '火', '水', '木', '金', '土'];
+const DAY_MS = 86400000;
+
+const VERSION = 'v4（人数表示・LINE表示名・まかない日ごと）';
+
+// ブラウザでこのURLを開いたとき、新しいバージョンが動いているか確認できます
+function doGet() {
+  return json_({ ok: true, version: VERSION, actions: ['apply', 'calendar', 'list'] });
 }
-@media (prefers-color-scheme: dark){
-  :root{
-    --bg1:#0E1D1A; --bg2:#1F1A10;
-    --bg:#121A17; --surface:#1B2723; --ink:#E8EFEB; --muted:#9AAAA3;
-    --forest:#5FD1C0; --on-forest:#0B2A26;
-    --btn:#FF8A73; --on-btn:#2B0F0B;
-    --sun:#F0BE3E; --on-sun:#2A2208;
-    --line:#2F403A; --ok:#7FD1A6; --err:#F08A78; --gray:#2A3631; --gray-ink:#7F8F88;
+
+function doPost(e) {
+  try {
+    const d = JSON.parse(e.postData.contents);
+    if (d.action === 'apply') return json_(apply_(d));
+    if (d.action === 'calendar') return json_(calendar_(d));
+    if (d.action === 'list') return json_(list_(d));
+    return json_({ ok: false, error: 'bad_request' });
+  } catch (err) {
+    return json_({ ok: false, error: 'server_error' });
   }
 }
-*{box-sizing:border-box}
-body{
-  margin:0; color:var(--ink); min-height:100vh;
-  background:var(--bg1); background:linear-gradient(165deg,var(--bg1),var(--bg2)); background-attachment:fixed;
-  font-family:"Zen Maru Gothic","Hiragino Maru Gothic ProN","Hiragino Sans","Yu Gothic",sans-serif;
-  line-height:1.7; -webkit-font-smoothing:antialiased;
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
 }
-.wrap{max-width:480px; margin:0 auto; padding:28px 20px 56px}
-.wrap.wide{max-width:760px}
-h1{font-size:26px; line-height:1.35; margin:0 0 6px; color:var(--forest); letter-spacing:.02em}
-h2{font-size:17px; margin:0 0 8px; color:var(--forest)}
-.brand{margin:0 0 4px; font-size:13px; color:var(--muted)}
-.lead{margin:0 0 26px; color:var(--muted); font-size:15px}
-fieldset{border:0; padding:0; margin:0 0 24px; min-width:0}
-legend{font-weight:700; font-size:16px; padding:0; margin-bottom:10px}
-.hint{margin:0 0 10px; font-size:13px; color:var(--muted)}
-.hidden{display:none !important}
 
-select,input[type=text],input[type=email],input[type=password],input[type=month]{
-  width:100%; font:inherit; font-size:18px; padding:14px 12px; border-radius:14px;
-  border:2px solid var(--line); background:var(--surface); color:var(--ink);
-}
-.stack > * + *{margin-top:10px}
-.stack label.f{display:block; font-size:13px; color:var(--muted); margin:14px 0 4px}
-select:focus-visible,input:focus-visible{outline:3px solid var(--sun); outline-offset:2px}
-/* お名前・LINE表示名・メールアドレスの枠は小さめ（文字は16px：これより小さいとiPhoneで画面が拡大されてしまう） */
-.info input[type=text],.info input[type=email]{font-size:16px; padding:8px 12px; border-radius:10px}
-.stack.info label.f{margin:10px 0 3px}
-
-/* ---- calendar ---- */
-.cal{background:var(--surface); border:2px solid var(--line); border-radius:18px; padding:12px 10px 10px}
-.calhead{display:flex; align-items:center; justify-content:space-between; margin-bottom:8px}
-.calhead b{font-size:18px}
-.nav{
-  width:44px; height:40px; border-radius:12px; border:2px solid var(--line); background:transparent;
-  color:var(--ink); font:inherit; font-size:18px; cursor:pointer;
-}
-.nav:disabled{opacity:.3; cursor:not-allowed}
-.grid{display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:4px}
-.wd{font-size:12px; text-align:center; color:var(--muted)}
-.wd.sat{color:#3C78B5} .wd.sun{color:var(--err)}
-button.day{
-  height:54px; padding:0; border-radius:10px; border:2px solid transparent; background:var(--bg);
-  color:var(--ink); font:inherit; font-size:15px; line-height:1.2; cursor:pointer;
-  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1px;
-}
-button.day small{font-size:10px; line-height:1.1; color:var(--muted); min-height:11px}
-button.day.has small{color:var(--forest); font-weight:700}
-button.day.today{border-color:var(--forest)}
-button.day.sel{background:var(--forest); color:var(--on-forest)}
-button.day.sel small{color:var(--on-forest)}
-button.day.mine{background:var(--sun); color:var(--on-sun)}
-button.day.mine small{color:var(--on-sun)}
-button.day.closed{background:var(--gray); color:var(--gray-ink); cursor:not-allowed}
-button.day.closed small{color:var(--gray-ink)}
-button.day.past{background:transparent; color:var(--gray-ink); opacity:.55; cursor:not-allowed}
-button.day:focus-visible{outline:3px solid var(--sun); outline-offset:1px}
-.legend{display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:10px; font-size:12px; color:var(--muted)}
-.legend i{display:inline-block; width:12px; height:12px; border-radius:4px; vertical-align:-1px; margin-right:4px}
-.calnote{margin:8px 0 0; font-size:13px; color:var(--muted); min-height:20px}
-
-/* ---- times / meal ---- */
-.times{display:grid; grid-template-columns:1fr 1fr; gap:10px}
-.times label{display:block; font-size:13px; color:var(--muted); margin-bottom:4px}
-.meal{display:grid; gap:10px}
-.meal input{position:absolute; opacity:0; pointer-events:none}
-.opt{
-  display:block; padding:16px; border-radius:16px; cursor:pointer;
-  background:var(--surface); border:2px solid var(--line); font-weight:700; font-size:17px;
-}
-.meal input:checked + .opt{border-color:var(--sun); background:var(--sun); color:var(--on-sun)}
-.meal input:checked + .opt::before{content:"✓ "}
-.meal input:focus-visible + .opt{outline:3px solid var(--sun); outline-offset:2px}
-.chips{display:flex; flex-wrap:wrap; gap:8px; margin-top:8px}
-.chk input{position:absolute; opacity:0; pointer-events:none}
-.chk span{display:block; padding:10px 12px; border-radius:12px; border:2px solid var(--line); background:var(--surface); font-size:14px; cursor:pointer}
-.chk input:checked + span{border-color:var(--sun); background:var(--sun); color:var(--on-sun)}
-.chk input:checked + span::before{content:"✓ "}
-.chk input:focus-visible + span{outline:3px solid var(--sun); outline-offset:2px}
-
-.when{background:var(--surface); border-radius:18px; padding:12px 16px; margin-bottom:12px; border:2px solid var(--line); font-size:15px}
-.when strong{color:var(--forest)}
-.price{background:var(--surface); border:2px solid var(--line); border-radius:18px; padding:14px 18px; margin-bottom:16px}
-.price div{display:flex; justify-content:space-between; gap:12px; padding:4px 0}
-.price .total{border-top:1px solid var(--line); margin-top:6px; padding-top:10px; font-weight:700; font-size:20px; color:var(--forest)}
-.price p{margin:8px 0 0; font-size:14px; color:var(--muted)}
-
-button.go{
-  width:100%; font:inherit; font-size:17px; font-weight:700; padding:16px; border:0; border-radius:18px;
-  background:var(--btn); color:var(--on-btn); cursor:pointer; box-shadow:0 4px 0 rgba(0,0,0,.18);
-}
-button.go:active:not(:disabled){transform:translateY(2px); box-shadow:0 2px 0 rgba(0,0,0,.18)}
-button.go:disabled{opacity:.5; cursor:not-allowed; box-shadow:none}
-button.go small{font-size:13px; font-weight:700; white-space:nowrap}
-button.ghost,button.small{
-  font:inherit; border-radius:16px; cursor:pointer; background:transparent;
-  border:2px solid var(--line); color:var(--ink); padding:12px 16px;
-}
-button.ghost{width:100%; margin-top:10px}
-button:focus-visible{outline:3px solid var(--sun); outline-offset:3px}
-.err{color:var(--err); font-size:14px; min-height:22px; margin:0 0 8px}
-.linebox{margin-top:16px; padding:16px; border-radius:16px; background:var(--surface); border:2px solid var(--line); text-align:center}
-.linebox h3{margin:0 0 10px; font-size:16px; color:var(--forest)}
-.linebox h3 a{color:var(--forest); text-decoration:underline; text-underline-offset:3px}
-.linebox h3 a:focus-visible{outline:3px solid var(--sun); outline-offset:2px; border-radius:4px}
-.linebox p{margin:0; font-size:14px; color:var(--muted)}
-.linkrow{text-align:center; margin-top:26px}
-.linkrow button{border:0; background:none; color:var(--muted); font:inherit; font-size:13px; text-decoration:underline; cursor:pointer}
-
-/* ---- my applications ---- */
-.mine-box{margin:0 0 24px}
-.app{background:var(--surface); border:2px solid var(--line); border-radius:16px; padding:10px 14px; margin-bottom:8px; font-size:14px}
-.app b{color:var(--forest)}
-
-/* ---- done ---- */
-.done{text-align:center; padding-top:28px}
-.done .mark{width:72px; height:72px; margin:0 auto 14px; border-radius:50%; background:var(--ok); display:grid; place-items:center; color:#fff; font-size:36px}
-.card{text-align:left; background:var(--surface); border:2px solid var(--line); border-radius:18px; padding:16px 18px; margin:18px 0}
-.card div{display:flex; justify-content:space-between; gap:12px; padding:6px 0}
-.card div + div{border-top:1px solid var(--line)}
-.card dt{color:var(--muted); white-space:nowrap} .card dd{margin:0; font-weight:700; text-align:right; word-break:break-all}
-
-/* ---- admin ---- */
-.ctrl{display:grid; gap:10px; margin-bottom:16px}
-.ctrl .row{display:grid; grid-template-columns:1fr auto; gap:10px}
-.report h2{font-size:20px; margin:18px 0 6px}
-.stats{display:flex; flex-wrap:wrap; gap:8px 22px; margin:0 0 12px; font-size:15px}
-.stats b{font-size:18px}
-table{width:100%; border-collapse:collapse; font-size:13px; background:var(--surface)}
-th,td{border:1px solid var(--line); padding:7px 8px; text-align:left; vertical-align:top}
-th{background:var(--bg); font-weight:700}
-td.num,th.num{text-align:right; white-space:nowrap}
-.note{font-size:13px; color:var(--muted)}
-
-@media (prefers-reduced-motion: no-preference){
-  button.day,.opt{transition:background .12s, border-color .12s}
-}
-@media print{
-  :root{--bg:#fff; --surface:#fff; --ink:#000; --muted:#444; --forest:#000; --line:#888}
-  body{background:#fff; color:#000}
-  .no-print{display:none !important}
-  .wrap{max-width:none; padding:0}
-  th{background:#eee !important; -webkit-print-color-adjust:exact; print-color-adjust:exact}
-  tr{break-inside:avoid}
-}
-</style>
-</head>
-<body>
-
-<!-- ============ 申込画面 ============ -->
-<div class="wrap" id="view-apply">
-  <form id="form" novalidate>
-    <p class="brand">レイビレッジ</p>
-    <h1>サポーターズサイト</h1>
-    <p class="lead">ボランティアに「参加したい」日を、カレンダーから選んでください。</p>
-
-    <fieldset class="stack info">
-      <legend>お申込みの方の情報</legend>
-      <label class="f" for="name" style="margin-top:0">お名前（本名）</label>
-      <input type="text" id="name" placeholder="例：山田 花子" autocomplete="name">
-      <label class="f" for="lineName">LINE表示名</label>
-      <input type="text" id="lineName" placeholder="LINEグループでの名前" autocomplete="off">
-      <label class="f" for="email">メールアドレス</label>
-      <input type="email" id="email" placeholder="例：example@gmail.com" autocomplete="email" inputmode="email">
-      <p class="hint">メールアドレスを入れると、あなたが申し込んだ日がカレンダーで色づきます。</p>
-    </fieldset>
-
-    <fieldset>
-      <legend>参加希望日</legend>
-      <p class="hint" id="pickHint"></p>
-      <div class="cal">
-        <div class="calhead">
-          <button type="button" class="nav" id="prev" aria-label="前の月">‹</button>
-          <b id="calTitle"></b>
-          <button type="button" class="nav" id="next" aria-label="次の月">›</button>
-        </div>
-        <div class="grid" id="wdrow"></div>
-        <div class="grid" id="cal" style="margin-top:4px"></div>
-        <div class="legend">
-          <span><i style="background:var(--sun)"></i>申込済（自分）</span>
-          <span><i style="background:var(--gray)"></i>定休日・休業日</span>
-          <span>数字＝申込人数</span>
-        </div>
-        <p class="calnote" id="calNote" aria-live="polite"></p>
-      </div>
-    </fieldset>
-
-    <div class="mine-box hidden" id="mineBox">
-      <h2>あなたの申し込み</h2>
-      <div id="mineList"></div>
-    </div>
-
-    <fieldset>
-      <legend>到着時刻と帰る時刻</legend>
-      <p class="hint">2日以上のときは、はじめの日の到着時刻と、さいごの日に帰る時刻を選んでください。</p>
-      <div class="times">
-        <div><label for="from">到着時刻</label><select id="from"></select></div>
-        <div><label for="to">帰る時刻</label><select id="to"></select></div>
-      </div>
-    </fieldset>
-
-    <fieldset>
-      <legend>まかない</legend>
-      <div class="meal">
-        <label><input type="radio" name="meal" value="あり"><span class="opt">まかない有り（300円）</span></label>
-        <label><input type="radio" name="meal" value="なし"><span class="opt">まかない無し</span></label>
-      </div>
-      <div id="mealDaysBox" class="hidden">
-        <p class="hint" style="margin:12px 0 0">まかないを食べない日は、チェックをはずしてください。（初日や最後の日だけいらないとき）</p>
-        <div class="chips" id="mealDays"></div>
-      </div>
-    </fieldset>
-
-    <div class="when" id="when" aria-live="polite"></div>
-    <div class="price" id="price" aria-live="polite"></div>
-
-    <p class="err" id="err" role="alert"></p>
-    <button type="submit" class="go" id="submitBtn">この内容で申し込む<small>（確認メールが届きます）</small></button>
-    <div class="linebox">
-      <h3 id="lineTitle">サポーターズLINEグループ</h3>
-      <p>ご変更等ございましたら上記LINEにてお知らせください。</p>
-    </div>
-    <div class="linkrow"><button type="button" id="toAdmin">管理人用</button></div>
-  </form>
-</div>
-
-<!-- ============ 完了画面 ============ -->
-<div class="wrap hidden" id="view-done">
-  <section class="done">
-    <div class="mark" aria-hidden="true">✓</div>
-    <h1 id="doneTitle">お申込みありがとうございます。</h1>
-    <p class="lead" id="doneLead"></p>
-    <dl class="card" id="card"></dl>
-    <button class="ghost" id="again" type="button">カレンダーにもどる</button>
-  </section>
-</div>
-
-<!-- ============ 管理人画面 ============ -->
-<div class="wrap wide hidden" id="view-admin">
-  <div class="no-print">
-    <p class="brand">サポーターズサイト</p>
-    <h1>管理人用：月ごとの一覧</h1>
-    <p class="lead">月を選んで「読み込む」→「PDFにする」で、その月の一覧をPDFで保存できます。</p>
-    <div class="ctrl">
-      <input type="password" id="key" placeholder="管理人パスコード" aria-label="管理人パスコード" autocomplete="off">
-      <div class="row">
-        <input type="month" id="month" aria-label="月">
-        <button type="button" class="small" id="load">読み込む</button>
-      </div>
-    </div>
-    <p class="err" id="adminErr" role="alert"></p>
-  </div>
-
-  <div class="report hidden" id="report">
-    <h2 id="reportTitle"></h2>
-    <div class="stats" id="stats"></div>
-    <table>
-      <thead><tr><th>期間</th><th>到着〜帰る</th><th>お名前（本名）</th><th>LINE表示名</th><th>まかない</th><th class="num">当月日数</th><th class="num">金額</th></tr></thead>
-      <tbody id="rows"></tbody>
-    </table>
-    <p class="note">ボランティア1日500円・まかない1食300円。金額はこの月の分です。お支払いは現地です。</p>
-  </div>
-
-  <div class="no-print">
-    <button type="button" class="go hidden" id="printBtn" style="margin-top:16px">PDFにする</button>
-    <p class="note hidden" id="printNote">開いた画面で「PDFに保存」を選んでください。</p>
-    <button type="button" class="ghost" id="backApply">申込画面にもどる</button>
-  </div>
-</div>
-
-<script>
-/* ===== 設定 ===== */
-const GAS_URL = "https://script.google.com/macros/s/AKfycbziAhPPUy7tKaV2VOo6mB-cZm5TOSbtCjf4uxdCuBjqk5BZjZVLTInMABeux-B7_jlDMw/exec";
-const ADMIN_EMAIL = "leivillagecrew@gmail.com";
-const LINE_URL = "https://line.me/ti/g/XS3_T8xwGZ";           // サポーターズLINEグループの招待リンク（https://line.me/… を "" の中に入れる）
-const FEE_VOLUNTEER = 500;   // 1日あたり
-const FEE_MEAL = 300;        // 1日あたり
-const CLOSED = [1, 4];       // 定休日の曜日（0=日,1=月,2=火,3=水,4=木,5=金,6=土）
-// 休業日（定休日以外のお休み）。1日だけ "YYYY-MM-DD"、続けてなら "開始~終了"
-// ※ Google側（.gs）の CLOSED_DATES とそろえてください
-const CLOSED_DATES = ["2026-11-10","2026-11-13","2026-11-22", "2026-12-22", "2026-12-26~2027-01-04"];
-const MAX_SPAN = 31;         // 続けて申し込める最大日数
-
-const WD = ["日","月","火","水","木","金","土"];
-const $ = id => document.getElementById(id);
-const pad = n => String(n).padStart(2, "0");
-const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const yen = n => Number(n).toLocaleString("ja-JP") + "円";
-const val = n => (document.querySelector(`input[name="${n}"]:checked`) || {}).value;
-const mins = s => { const [h, m] = s.split(":").map(Number); return h * 60 + m; };
-const isoOf = (y, m0, d) => `${y}-${pad(m0 + 1)}-${pad(d)}`;
-const parse = iso => { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); };
-const labelOf = iso => { const d = parse(iso); return `${d.getMonth() + 1}月${d.getDate()}日（${WD[d.getDay()]}）`; };
-const rangeLabel = (a, b) => a === b ? labelOf(a) : `${labelOf(a)}〜${labelOf(b)}`;
-const isClosed = iso => CLOSED.includes(parse(iso).getDay()) ||
-  CLOSED_DATES.some(x => { const [a, b = a] = x.split("~"); return iso >= a && iso <= b; });
-const emailOk = s => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
-
-function spanDays(a, b) { return Math.round((parse(b) - parse(a)) / 86400000) + 1; }
-function openDays(a, b) {
-  const out = [], start = parse(a), n = spanDays(a, b);
-  for (let i = 0; i < n; i++) {
-    const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
-    const iso = isoOf(d.getFullYear(), d.getMonth(), d.getDate());
-    if (!isClosed(iso)) out.push(iso);
+// ----- 日付のヘルパー（YYYY-MM-DD の文字列で扱う） -----
+function pad_(n) { return (n < 10 ? '0' : '') + n; }
+function ms_(iso) { const p = iso.split('-').map(Number); return Date.UTC(p[0], p[1] - 1, p[2]); }
+function iso_(t) { const d = new Date(t); return d.getUTCFullYear() + '-' + pad_(d.getUTCMonth() + 1) + '-' + pad_(d.getUTCDate()); }
+function weekday_(iso) { return new Date(ms_(iso)).getUTCDay(); }
+function isClosed_(iso) { return CLOSED_WEEKDAYS.indexOf(weekday_(iso)) >= 0; }
+function span_(a, b) { return Math.round((ms_(b) - ms_(a)) / DAY_MS) + 1; }
+function openDays_(a, b) {
+  const out = [];
+  const n = span_(a, b);
+  for (let i = 0; i < n && i < 400; i++) {
+    const iso = iso_(ms_(a) + i * DAY_MS);
+    if (!isClosed_(iso)) out.push(iso);
   }
   return out;
 }
-function totalOf(days, mealN) { return days * FEE_VOLUNTEER + mealN * FEE_MEAL; }
-function mealLabel(meal, dayList, mealDays) {
-  if (meal !== "あり") return "まかない無し";
-  const md = mealDays || [];
-  let t = `まかない有り（${md.length}食）`;
-  const skip = dayList.filter(d => !md.includes(d));
-  if (skip.length) t += `　食べない日：${skip.map(labelOf).join("、")}`;
-  return t;
+function label_(iso) {
+  const p = iso.split('-').map(Number);
+  return p[1] + '月' + p[2] + '日（' + WD[weekday_(iso)] + '）';
 }
+function rangeLabel_(a, b) { return a === b ? label_(a) : label_(a) + '〜' + label_(b); }
+function totalOf_(days, mealN) { return days * FEE_VOLUNTEER + mealN * FEE_MEAL; }
+function today_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'); }
 
-/* ===== 状態 ===== */
-const now = new Date();
-const todayISO = isoOf(now.getFullYear(), now.getMonth(), now.getDate());
-const view = { y: now.getFullYear(), m: now.getMonth() };
-let selStart = null, selEnd = null, phase = 0;   // phase 0:未選択 1:はじめの日を選んだ 2:期間を選んだ
-let counts = {}, mine = new Set(), myApps = [];
-let mealOff = new Set();   // まかないを食べない日
-let loadSeq = 0;
-
-/* ===== 時間 ===== */
-for (let h = 7; h <= 21; h++) for (const m of [0, 30]) {
-  if (h === 21 && m) continue;
-  const s = `${h}:${m ? "30" : "00"}`;
-  $("from").add(new Option(s, s));
-  $("to").add(new Option(s, s));
-}
-$("from").value = "10:00"; $("to").value = "15:00";
-
-/* ===== カレンダー ===== */
-$("wdrow").innerHTML = ["月","火","水","木","金","土","日"]
-  .map((w, i) => `<span class="wd ${i === 5 ? "sat" : i === 6 ? "sun" : ""}">${w}</span>`).join("");
-
-function renderCal() {
-  const { y, m } = view;
-  $("calTitle").textContent = `${y}年${m + 1}月`;
-  const lead = (new Date(y, m, 1).getDay() + 6) % 7;   // 月曜はじまり
-  const nDays = new Date(y, m + 1, 0).getDate();
-  let html = "";
-  for (let i = 0; i < lead; i++) html += "<span></span>";
-  for (let d = 1; d <= nDays; d++) {
-    const id = isoOf(y, m, d);
-    const closed = isClosed(id), past = id < todayISO, isMine = mine.has(id);
-    const inSel = !!selStart && id >= selStart && id <= selEnd && !closed;
-    const n = counts[id] || 0;
-    const cls = ["day"];
-    if (closed) cls.push("closed"); else if (past) cls.push("past");
-    if (isMine) cls.push("mine");
-    if (inSel) cls.push("sel");
-    if (n) cls.push("has");
-    if (id === todayISO) cls.push("today");
-    const sub = closed ? "休" : past ? "" : isMine ? `✓${n}人` : n ? `${n}人` : "";
-    const disabled = closed || past || isMine;
-    const aria = `${labelOf(id)}${closed ? " 定休日・休業日" : ""}${n ? ` ${n}人申込` : ""}${isMine ? " 申込済（自分）" : ""}`;
-    html += `<button type="button" class="${cls.join(" ")}" data-iso="${id}" aria-label="${aria}"${disabled ? " disabled" : ""}>${d}<small>${sub}</small></button>`;
+// ----- シート -----
+function sheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(SHEET_NAME);
+  if (!sh) {
+    sh = ss.insertSheet(SHEET_NAME);
+    sh.appendRow(['申込日時', '開始日', '終了日', '到着', '帰る', '名前', 'メール', 'まかない', '日数', '金額', 'まかない日', 'LINE表示名']);
+    sh.getRange('B:E').setNumberFormat('@'); // 日付・時間を文字として保存
+    sh.setFrozenRows(1);
   }
-  $("cal").innerHTML = html;
-  const curIdx = now.getFullYear() * 12 + now.getMonth(), viewIdx = y * 12 + m;
-  $("prev").disabled = viewIdx <= curIdx;
-  $("next").disabled = viewIdx >= curIdx + 5;
+  if (!sh.getRange(1, 11).getValue()) sh.getRange(1, 11).setValue('まかない日'); // K列：まかないを食べる日
+  if (!sh.getRange(1, 12).getValue()) sh.getRange(1, 12).setValue('LINE表示名');   // L列
+  return sh;
 }
 
-$("prev").addEventListener("click", () => shiftMonth(-1));
-$("next").addEventListener("click", () => shiftMonth(1));
-function shiftMonth(delta) {
-  const d = new Date(view.y, view.m + delta, 1);
-  view.y = d.getFullYear(); view.m = d.getMonth();
-  counts = {}; mine = new Set();
-  renderCal(); loadMonth();
+function readRows_() {
+  const tz = Session.getScriptTimeZone();
+  const text = v => (v instanceof Date ? Utilities.formatDate(v, tz, 'yyyy-MM-dd') : String(v));
+  const time = v => (v instanceof Date ? Utilities.formatDate(v, tz, 'H:mm') : String(v));
+  return sheet_().getDataRange().getValues().slice(1)
+    .filter(r => r[1] && r[2])
+    .map(r => {
+      const start = text(r[1]), end = text(r[2]), meal = String(r[7]);
+      const od = openDays_(start, end);
+      const raw = r[10] ? String(r[10]) : '';
+      // K列がない古い行は「全日まかない有り」とみなす
+      const saved = raw.indexOf('m:') === 0 ? raw.slice(2).split('|').filter(Boolean) : null;
+      const mealDays = meal === 'あり' ? (saved ? od.filter(x => saved.indexOf(x) >= 0) : od) : [];
+      return {
+        start: start, end: end, from: time(r[3]), to: time(r[4]),
+        name: String(r[5]), email: String(r[6]), meal: meal,
+        days: Number(r[8]), total: Number(r[9]), mealDays: mealDays, line: String(r[11] || '')
+      };
+    });
 }
 
-$("cal").addEventListener("click", e => {
-  const b = e.target.closest("button.day");
-  if (!b || b.disabled) return;
-  pick(b.dataset.iso);
-});
-
-function pick(id) {
-  $("err").textContent = "";
-  mealOff = new Set();
-  if (phase === 1 && id >= selStart) {
-    if (spanDays(selStart, id) > MAX_SPAN) return $("err").textContent = `続けて申し込めるのは${MAX_SPAN}日までです`;
-    selEnd = id; phase = 2;
-  } else if (phase === 1) {
-    selStart = selEnd = id;                // 前の日を選びなおした
-  } else {
-    selStart = selEnd = id; phase = 1;
+// ----- 申し込み -----
+function apply_(d) {
+  const name = String(d.name || '').trim().slice(0, 60);
+  const lineName = String(d.lineName || '').trim().slice(0, 60);
+  const email = String(d.email || '').trim().slice(0, 120);
+  const okDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
+  const okTime = t => /^\d{1,2}:\d{2}$/.test(t || '');
+  if (!name || !lineName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !okDate(d.start) || !okDate(d.end) ||
+      !okTime(d.from) || !okTime(d.to) || (d.meal !== 'あり' && d.meal !== 'なし')) {
+    return { ok: false, error: 'invalid' };
   }
-  renderCal(); refresh();
-}
-
-/* ===== 内容・料金の表示 ===== */
-function refresh() {
-  const meal = val("meal");
-  $("pickHint").textContent =
-    phase === 0 ? "はじめの日をタップしてください。" :
-    phase === 1 ? "1日だけなら、このまま下へ。2日以上なら、さいごの日をタップしてください。" :
-                  "選びなおすときは、もう一度はじめの日をタップしてください。";
-  if (!selStart) {
-    $("mealDaysBox").classList.add("hidden");
-    $("when").textContent = "カレンダーで日にちを選んでください";
-    $("price").innerHTML = `<p>日にちとまかないを選ぶと、合計金額が表示されます。</p>`;
-    return;
-  }
-  const dayList = openDays(selStart, selEnd);
-  const days = dayList.length;
-  const skipped = spanDays(selStart, selEnd) - days;
-  const mealDays = meal === "あり" ? dayList.filter(d => !mealOff.has(d)) : [];
-
-  const showChips = meal === "あり" && days > 1;
-  $("mealDaysBox").classList.toggle("hidden", !showChips);
-  if (showChips) {
-    $("mealDays").innerHTML = dayList.map(d =>
-      `<label class="chk"><input type="checkbox" value="${d}"${mealOff.has(d) ? "" : " checked"}><span>${labelOf(d)}</span></label>`
-    ).join("");
+  if (ms_(d.end) < ms_(d.start) || span_(d.start, d.end) > MAX_SPAN) return { ok: false, error: 'invalid' };
+  if (d.start < today_()) return { ok: false, error: 'past' };
+  if (isClosed_(d.start) || isClosed_(d.end)) return { ok: false, error: 'closed' };
+  if (d.start === d.end) {
+    const f = d.from.split(':').map(Number), t = d.to.split(':').map(Number);
+    if (t[0] * 60 + t[1] <= f[0] * 60 + f[1]) return { ok: false, error: 'invalid' };
   }
 
-  $("when").innerHTML = `<strong>${rangeLabel(selStart, selEnd)}</strong>　${days}日間` +
-    (skipped ? `（定休日・休業日${skipped}日は除きます）` : "");
-  let html = `<div><span>ボランティア ${yen(FEE_VOLUNTEER)}×${days}日</span><span>${yen(FEE_VOLUNTEER * days)}</span></div>`;
-  if (meal === "あり") {
-    html += `<div><span>まかない ${yen(FEE_MEAL)}×${mealDays.length}食</span><span>${yen(FEE_MEAL * mealDays.length)}</span></div>`;
-  } else if (meal === "なし") {
-    html += `<div><span>まかない（なし）</span><span>0円</span></div>`;
+  const days = openDays_(d.start, d.end);
+  // まかないを食べる日（指定がなければ全日）。金額はサーバー側で計算
+  let mealDays = [];
+  if (d.meal === 'あり') {
+    const req = Array.isArray(d.mealDays) ? d.mealDays : days;
+    mealDays = days.filter(x => req.indexOf(x) >= 0);
+    if (!mealDays.length) return { ok: false, error: 'invalid' };
   }
-  if (meal) {
-    html += `<div class="total"><span>合計</span><span>${yen(totalOf(days, mealDays.length))}</span></div><p>現地でお支払いください。</p>`;
-  } else {
-    html += `<p>まかないの有り・無しを選ぶと、合計金額が表示されます。</p>`;
+  const total = totalOf_(days.length, mealDays.length);
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    // 同じメールで、すでに申し込んだ日と重なっていないか
+    const mine = {};
+    readRows_().forEach(r => {
+      if (r.email.toLowerCase() === email.toLowerCase()) openDays_(r.start, r.end).forEach(x => { mine[x] = true; });
+    });
+    if (days.some(x => mine[x])) return { ok: false, error: 'duplicate' };
+    sheet_().appendRow([new Date(), d.start, d.end, d.from, d.to, name, email, d.meal, days.length, total, 'm:' + mealDays.join('|'), lineName]);
+  } finally {
+    lock.releaseLock();
   }
-  $("price").innerHTML = html;
-}
-$("mealDays").addEventListener("change", e => {
-  const cb = e.target;
-  if (!cb || cb.type !== "checkbox") return;
-  if (cb.checked) mealOff.delete(cb.value); else mealOff.add(cb.value);
-  refresh();
-});
-$("form").addEventListener("change", refresh);
-$("form").addEventListener("input", () => { $("err").textContent = ""; });
 
-/* ===== 画面切り替え ===== */
-function show(v) {
-  ["apply", "done", "admin"].forEach(n => $("view-" + n).classList.toggle("hidden", n !== v));
-  window.scrollTo(0, 0);
-}
+  let mealText = 'まかない無し';
+  if (mealDays.length) {
+    mealText = 'まかない有り（' + mealDays.length + '食）';
+    const skip = days.filter(x => mealDays.indexOf(x) < 0);
+    if (skip.length) mealText += '　食べない日：' + skip.map(label_).join('、');
+  }
+  const body = [
+    'サポーターズサイトに申し込みがありました。',
+    '',
+    '【お名前（本名）】' + name,
+    '【LINE表示名】' + lineName,
+    '【メール】' + email,
+    '【日にち】' + rangeLabel_(d.start, d.end) + '（' + days.length + '日間）',
+    '【到着時刻】' + d.from,
+    '【帰る時刻】' + d.to,
+    '【まかない】' + mealText,
+    '【ボランティア】' + FEE_VOLUNTEER + '円×' + days.length + '日',
+    '【まかない代】' + (mealDays.length ? FEE_MEAL + '円×' + mealDays.length + '食' : 'なし'),
+    '【合計】' + total + '円（現地でお支払いください）',
+    '',
+    'レイビレッジ'
+  ].join('\n');
 
-/* ===== 人数・自分の申し込みを読み込む ===== */
-async function post(payload) {
-  const res = await fetch(GAS_URL, {
-    method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(payload)
+  MailApp.sendEmail({
+    to: email,
+    cc: ADMIN_EMAIL,
+    replyTo: ADMIN_EMAIL,
+    subject: '【サポーターズサイト】' + rangeLabel_(d.start, d.end) + ' ' + name + 'さん',
+    body: body,
+    name: 'サポーターズサイト'
   });
-  return res.json();
+  return { ok: true };
 }
 
-async function loadMonth() {
-  if (!GAS_URL) { $("calNote").textContent = "人数の表示には、Googleとのつなぎ込みが必要です。"; return; }
-  const seq = ++loadSeq;
-  const month = `${view.y}-${pad(view.m + 1)}`;
-  const email = $("email").value.trim();
-  $("calNote").textContent = "人数を読み込み中…";
-  try {
-    const data = await post({ action: "calendar", month, email: emailOk(email) ? email : "" });
-    if (seq !== loadSeq) return;
-    if (!data.ok) throw new Error();
-    counts = data.counts || {};
-    mine = new Set(data.mine || []);
-    myApps = data.myApps || [];
-    $("calNote").textContent = "";
-  } catch (e) {
-    if (seq !== loadSeq) return;
-    $("calNote").textContent = "人数を読み込めませんでした。少し待って、もう一度ひらいてください。";
+// ----- カレンダー用（誰でも：人数だけ。名前は返さない） -----
+function calendar_(d) {
+  if (!/^\d{4}-\d{2}$/.test(d.month || '')) return { ok: false, error: 'invalid' };
+  const rows = readRows_();
+  const counts = {};
+  rows.forEach(r => {
+    openDays_(r.start, r.end).forEach(x => {
+      if (x.indexOf(d.month) === 0) counts[x] = (counts[x] || 0) + 1;
+    });
+  });
+
+  let mine = [];
+  let myApps = [];
+  const email = String(d.email || '').trim().toLowerCase();
+  if (email) {
+    const today = today_();
+    const mineRows = rows.filter(r => r.email.toLowerCase() === email);
+    mineRows.forEach(r => {
+      openDays_(r.start, r.end).forEach(x => { if (x.indexOf(d.month) === 0) mine.push(x); });
+    });
+    myApps = mineRows
+      .filter(r => r.end >= today)
+      .sort((a, b) => a.start.localeCompare(b.start))
+      .map(r => ({ start: r.start, end: r.end, from: r.from, to: r.to, meal: r.meal, mealN: r.mealDays.length, days: r.days, total: r.total }));
   }
-  renderCal(); renderMine();
+  return { ok: true, counts: counts, mine: mine, myApps: myApps };
 }
 
-function renderMine() {
-  const has = myApps.length > 0;
-  $("mineBox").classList.toggle("hidden", !has);
-  $("mineList").innerHTML = myApps.map(a =>
-    `<div class="app"><b>${rangeLabel(a.start, a.end)}</b>（${esc(a.days)}日）<br>` +
-    `到着${esc(a.from)}・帰る${esc(a.to)}　${a.meal === "あり" ? "まかない" + esc(a.mealN) + "食" : "まかない無し"}　${yen(a.total)}</div>`
-  ).join("");
+// ----- 管理人用：月ごとの一覧 -----
+function list_(d) {
+  if (!d.key || d.key !== ADMIN_KEY) return { ok: false, error: 'unauthorized' };
+  if (!/^\d{4}-\d{2}$/.test(d.month || '')) return { ok: false, error: 'invalid' };
+  const out = [];
+  readRows_().forEach(r => {
+    const n = openDays_(r.start, r.end).filter(x => x.indexOf(d.month) === 0).length;
+    if (!n) return;
+    const mealN = r.mealDays.filter(x => x.indexOf(d.month) === 0).length;
+    out.push({
+      start: r.start, end: r.end, from: r.from, to: r.to, name: r.name, line: r.line, meal: r.meal,
+      mealN: mealN, days: n, total: totalOf_(n, mealN)
+    });
+  });
+  return { ok: true, rows: out };
 }
-
-/* 名前・メールをこの端末に覚えておく */
-function saveMe() { try { localStorage.setItem("ss_me", JSON.stringify({ n: $("name").value, l: $("lineName").value, e: $("email").value })); } catch (e) {} }
-function restoreMe() {
-  try {
-    const me = JSON.parse(localStorage.getItem("ss_me") || "null");
-    if (me) { $("name").value = me.n || ""; $("lineName").value = me.l || ""; $("email").value = me.e || ""; }
-  } catch (e) {}
-}
-$("email").addEventListener("change", () => { saveMe(); loadMonth(); });
-$("name").addEventListener("change", saveMe);
-$("lineName").addEventListener("change", saveMe);
-
-/* ===== 申し込み ===== */
-function buildBody(p) {
-  const days = openDays(p.start, p.end).length;
-  return [
-    "サポーターズサイトに申し込みがありました。",
-    "",
-    `【お名前（本名）】${p.name}`,
-    `【LINE表示名】${p.lineName}`,
-    `【メール】${p.email}`,
-    `【日にち】${rangeLabel(p.start, p.end)}（${days}日間）`,
-    `【到着時刻】${p.from}`,
-    `【帰る時刻】${p.to}`,
-    `【まかない】${mealLabel(p.meal, openDays(p.start, p.end), p.mealDays)}`,
-    `【ボランティア】${yen(FEE_VOLUNTEER)}×${days}日`,
-    `【合計】${yen(p.total)}（現地でお支払いください）`
-  ].join("\n");
-}
-
-function showDone(p, viaMail) {
-  const days = openDays(p.start, p.end).length;
-  $("doneTitle").textContent = viaMail ? "メールを送ってください" : "お申込みありがとうございます。";
-  $("doneLead").textContent = viaMail
-    ? "メールアプリが開きます。内容を確認して「送信」を押すと申し込み完了です。"
-    : "申し込み内容を、管理人とあなたのメールに送りました。カレンダーでもいつでも確認できます。";
-  $("card").innerHTML = [
-    ["お名前（本名）", p.name], ["LINE表示名", p.lineName], ["メール", p.email], ["日にち", `${rangeLabel(p.start, p.end)}（${days}日間）`],
-    ["到着時刻", p.from], ["帰る時刻", p.to], ["まかない", mealLabel(p.meal, openDays(p.start, p.end), p.mealDays)],
-    ["合計", yen(p.total) + "（現地払い）"]
-  ].map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("");
-  show("done");
-}
-
-$("form").addEventListener("submit", async e => {
-  e.preventDefault();
-  const p = {
-    action: "apply",
-    name: $("name").value.trim(), lineName: $("lineName").value.trim(), email: $("email").value.trim(),
-    start: selStart, end: selEnd, from: $("from").value, to: $("to").value, meal: val("meal")
-  };
-  if (!p.name) return $("err").textContent = "お名前（本名）を入力してください";
-  if (!p.lineName) return $("err").textContent = "LINE表示名を入力してください";
-  if (!emailOk(p.email)) return $("err").textContent = "メールアドレスを正しく入力してください";
-  if (!p.start) return $("err").textContent = "カレンダーで参加希望日を選んでください";
-  const days = openDays(p.start, p.end);
-  if (days.some(d => mine.has(d))) return $("err").textContent = "すでに申し込み済みの日が入っています。日にちを選びなおしてください";
-  if (p.start === p.end && mins(p.to) <= mins(p.from)) return $("err").textContent = "帰る時刻は、到着時刻より後にしてください";
-  if (!p.meal) return $("err").textContent = "まかないの有り・無しを選んでください";
-  p.mealDays = p.meal === "あり" ? days.filter(d => !mealOff.has(d)) : [];
-  if (p.meal === "あり" && !p.mealDays.length) return $("err").textContent = "まかない有りのときは、食べる日を1日以上チェックしてください";
-  p.total = totalOf(days.length, p.mealDays.length);
-  saveMe();
-
-  if (!GAS_URL) {
-    const subject = `【サポーターズサイト】${rangeLabel(p.start, p.end)} ${p.name}（LINE：${p.lineName}）`;
-    location.href = `mailto:${ADMIN_EMAIL}?cc=${encodeURIComponent(p.email)}` +
-      `&subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(buildBody(p))}`;
-    return showDone(p, true);
-  }
-
-  const btn = $("submitBtn");
-  const BTN_LABEL = btn.innerHTML;
-  btn.disabled = true; btn.textContent = "送信中…";
-  try {
-    const data = await post(p);
-    if (!data.ok) {
-      $("err").textContent =
-        data.error === "duplicate" ? "すでに申し込み済みの日が入っています。日にちを選びなおしてください" :
-        data.error === "closed" ? "定休日・休業日は選べません。日にちを選びなおしてください" :
-        data.error === "past" ? "過ぎた日は選べません" :
-        "送信できませんでした。入力内容を確認してください";
-      return;
-    }
-    showDone(p, false);
-    selStart = selEnd = null; phase = 0; mealOff = new Set();
-    loadMonth(); refresh();
-  } catch (err) {
-    $("err").textContent = "送信できませんでした。通信を確認して、もう一度押してください。";
-  } finally {
-    btn.disabled = false; btn.innerHTML = BTN_LABEL;
-  }
-});
-
-$("again").addEventListener("click", () => { renderCal(); refresh(); show("apply"); });
-
-/* ===== 管理人画面 ===== */
-$("toAdmin").addEventListener("click", () => {
-  if (!$("month").value) $("month").value = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
-  show("admin");
-});
-$("backApply").addEventListener("click", () => show("apply"));
-
-$("load").addEventListener("click", async () => {
-  const err = $("adminErr"); err.textContent = "";
-  if (!GAS_URL) return err.textContent = "Googleとのつなぎ込み（GAS_URL）がまだなので、一覧は読み込めません。";
-  if (!$("key").value) return err.textContent = "パスコードを入力してください";
-  if (!$("month").value) return err.textContent = "月を選んでください";
-  $("load").disabled = true; $("load").textContent = "読み込み中…";
-  try {
-    const data = await post({ action: "list", month: $("month").value, key: $("key").value });
-    if (!data.ok) throw new Error(data.error || "");
-    renderReport($("month").value, data.rows);
-  } catch (e) {
-    err.textContent = e.message === "unauthorized" ? "パスコードが違います" : "読み込めませんでした。もう一度お試しください。";
-  } finally {
-    $("load").disabled = false; $("load").textContent = "読み込む";
-  }
-});
-
-function renderReport(month, rows) {
-  rows.sort((a, b) => (a.start + a.from).localeCompare(b.start + b.from, "ja", { numeric: true }));
-  const [y, m] = month.split("-").map(Number);
-  $("reportTitle").textContent = `サポーターズサイト　${y}年${m}月 参加者一覧`;
-  const dayTotal = rows.reduce((s, r) => s + Number(r.days || 0), 0);
-  const mealDays = rows.reduce((s, r) => s + Number(r.mealN || 0), 0);
-  const sum = rows.reduce((s, r) => s + Number(r.total || 0), 0);
-  $("stats").innerHTML =
-    `<span>申込 <b>${rows.length}</b>件</span><span>延べ <b>${dayTotal}</b>日</span>` +
-    `<span>まかない <b>${mealDays}</b>食</span><span>合計 <b>${yen(sum)}</b></span>`;
-  $("rows").innerHTML = rows.length
-    ? rows.map(r => `<tr><td>${rangeLabel(r.start, r.end)}</td><td>${esc(r.from)}〜${esc(r.to)}</td><td>${esc(r.name)}</td><td>${esc(r.line || "")}</td>` +
-        `<td>${r.mealN ? esc(r.mealN) + "食" : "無し"}</td><td class="num">${esc(r.days)}日</td><td class="num">${yen(r.total)}</td></tr>`).join("")
-    : `<tr><td colspan="7">この月の申し込みはありません</td></tr>`;
-  $("report").classList.remove("hidden");
-  $("printBtn").classList.remove("hidden");
-  $("printNote").classList.remove("hidden");
-}
-$("printBtn").addEventListener("click", () => window.print());
-
-/* ===== 起動 ===== */
-/* LINE_URL が入っていれば「サポーターズLINEグループ」の文字をリンクにする */
-if (/^https:\/\//.test(LINE_URL)) {
-  $("lineTitle").innerHTML = `<a href="${esc(LINE_URL)}" target="_blank" rel="noopener">サポーターズLINEグループ</a>`;
-}
-restoreMe();
-renderCal(); refresh(); renderMine();
-loadMonth();
-</script>
-</body>
-</html>
